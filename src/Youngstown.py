@@ -1,58 +1,84 @@
 #!/usr/bin/env python
+# coding: utf-8
+
+# In[6]:
+
+
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
 """
-Youngstown Food Access Information System
+YOUNGSTOWN FOOD ACCESS INFORMATION SYSTEM
+CSCI 6920 - Term Project
 
-The census tract shapefile is the sole source of study-area boundaries.
-Only features present in YoungstownCensusTracts.shp are analysed and mapped.
-ACS records are joined to those features by tract GEOID; ACS does not add tracts.
+This version uses ONLY the supplied files stored in C:\\Users\\kibow\\Documents\\Data:
+  - YoungstownCensusTracts.shp and its shapefile sidecar files
+  - grocery_stores.csv
+  - resources.csv
+  - wrta_gfts.zip (GTFS transit data)
 
-Inputs:
-    data/input/YoungstownCensusTracts.shp (+ .shx, .dbf, .prj)
-    data/input/acs_data.csv
-    data/input/grocery_stores.csv
-    data/input/resources.csv
-    data/input/wrta_gfts.zip
+IMPORTANT DATA LIMITATION
+-------------------------
+The supplied data folder does not contain acs_data.csv. Therefore, this version does not
+calculate or display population, income, poverty, population density, or vehicle
+ownership. It also does not describe the study area as all of Mahoning County:
+the supplied boundary file contains 31 City of Youngstown census tracts.
 
-Outputs:
-    site/index.html
-    site/food_access_scores.csv
-    data/output/youngstown_food_access.gpkg
+The dashboard calculates a data-supported Food Access Score using:
+  1. Distance to the nearest full-service grocery store
+  2. Distance to the nearest WRTA bus stop
+  3. Distance to the nearest food pantry / food giveaway
+  4. Number of full-service grocery stores within one mile
+
+The score is a relative spatial-access indicator, not a measure of household need.
+It ranges from 0 (lower access concern among the supplied tracts) to 100
+(higher access concern among the supplied tracts).
 """
 
 from pathlib import Path
-import io
+import os
 import re
 import sys
 import zipfile
+import tempfile
+import shutil
+import io
 
 import numpy as np
 import pandas as pd
-import geopandas as gpd
-import folium
-from folium import plugins
-from shapely.geometry import LineString
+
+try:
+    import geopandas as gpd
+    import folium
+    from folium import plugins
+    from shapely.geometry import LineString
+except ImportError as err:
+    sys.exit(
+        f"Missing package '{err.name}'. Install the required packages with:\n"
+        "pip install geopandas pandas numpy folium shapely pyogrio"
+    )
 
 
 # ---------------------------------------------------------------------
-# PATHS AND SETTINGS
+# CONFIGURATION
 # ---------------------------------------------------------------------
 
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-DATA_DIR = PROJECT_DIR / "data" / "input"
-OUTPUT_DIR = PROJECT_DIR / "data" / "output"
-SITE_DIR = PROJECT_DIR / "site"
-
-TRACT_FILE = DATA_DIR / "YoungstownCensusTracts.shp"
-ACS_FILE = DATA_DIR / "acs_data.csv"
-STORE_FILE = DATA_DIR / "grocery_stores.csv"
-RESOURCE_FILE = DATA_DIR / "resources.csv"
-GTFS_FILE = DATA_DIR / "wrta_gfts.zip"
+SCRIPT_DIR = Path(__file__).resolve().parent
+# The supplied data files are stored directly in this folder.
+# You can override this path by setting the FOOD_DATA_DIR environment variable.
+DATA_DIR = Path(
+    os.environ.get("FOOD_DATA_DIR", r"C:\Users\kibow\Documents\Data")
+).resolve()
+OUT_DIR = Path(
+    os.environ.get("FOOD_OUTPUT_DIR", DATA_DIR / "output")
+).resolve()
 
 CRS_WGS84 = "EPSG:4326"
-CRS_DISTANCE = "EPSG:3734"  # Ohio State Plane South, feet
+CRS_DISTANCE = "EPSG:3734"       # Ohio State Plane South, feet
 FEET_PER_MILE = 5280
-NEARBY_DATA_BUFFER_MILES = 3.0
-GROCERY_COUNT_RADIUS_MILES = 1.0
+
+# Coordinate screening bounds for the supplied Youngstown-area data.
+BBOX = {"lat": (40.5, 41.3), "lon": (-81.1, -80.3)}
 
 FULL_SERVICE_TYPES = {
     "supermarket",
@@ -60,7 +86,7 @@ FULL_SERVICE_TYPES = {
     "grocery store",
 }
 
-STORE_CATEGORIES = {
+STORE_CATEGORY = {
     "supermarket": "Full-service grocery",
     "super store": "Full-service grocery",
     "grocery store": "Full-service grocery",
@@ -71,15 +97,20 @@ STORE_CATEGORIES = {
     "other": "Other food store",
 }
 
-# Relative spatial-access score. ACS variables are reported as context
-# and are not included in this score.
+WALK_TO_TRANSIT_MILES = 0.25
+COUNT_RADIUS_MILES = 1.0
+
+# These weights use only measures available in the supplied files.
+# Higher distance and fewer nearby groceries indicate greater access concern.
 WEIGHTS = {
-    "grocery_distance": 0.40,
-    "bus_distance": 0.25,
-    "food_resource_distance": 0.20,
+    "dist_grocery": 0.40,
+    "dist_bus": 0.25,
+    "dist_food_resource": 0.20,
     "grocery_scarcity": 0.15,
 }
+assert abs(sum(WEIGHTS.values()) - 1.0) < 1e-9
 
+CATEGORY_LABELS = ["Lower", "Moderate", "High", "Very High"]
 CATEGORY_COLORS = {
     "Lower": "#2ca25f",
     "Moderate": "#fee08b",
@@ -92,798 +123,697 @@ CATEGORY_COLORS = {
 # GENERAL HELPERS
 # ---------------------------------------------------------------------
 
-def log(message):
-    print(f"\n{message}")
+def banner(title):
+    print("\n" + "=" * 72)
+    print(title)
+    print("=" * 72)
 
 
-def clean_text(value):
+def read_csv_bytes(data, **kwargs):
+    """Read supplied CSV bytes, accommodating the encoding used by resources.csv."""
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            df = pd.read_csv(io.BytesIO(data), encoding=encoding, **kwargs)
+            df.columns = [str(c).strip() for c in df.columns]
+            return df
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("Could not decode one of the supplied CSV files.")
+
+
+def numeric(series):
+    """Convert text to numbers; invalid values become missing."""
+    cleaned = series.astype(str).str.replace(r"[,$%]", "", regex=True).str.strip()
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def valid_coordinates(lat, lon):
+    return (
+        lat.between(*BBOX["lat"]) &
+        lon.between(*BBOX["lon"])
+    ).fillna(False)
+
+
+def make_points(df, lon_col="lon", lat_col="lat"):
+    result = gpd.GeoDataFrame(
+        df.copy(),
+        geometry=gpd.points_from_xy(df[lon_col], df[lat_col]),
+        crs=CRS_WGS84,
+    )
+    return result.to_crs(CRS_DISTANCE)
+
+
+def tag_with_tract(points, tracts):
+    joined = gpd.sjoin(
+        points,
+        tracts[["Tract_ID", "geometry"]],
+        how="left",
+        predicate="within",
+    )
+    joined = joined.drop(columns=["index_right"], errors="ignore")
+    joined = joined[~joined.index.duplicated(keep="first")].copy()
+    joined["in_study_area"] = joined["Tract_ID"].notna()
+    return joined
+
+
+def normalize_text(value):
     if pd.isna(value):
         return ""
     return re.sub(r"\s+", " ", str(value)).strip()
 
 
-def to_numeric(series):
-    cleaned = series.astype(str).str.replace(r"[$,%]", "", regex=True).str.strip()
-    return pd.to_numeric(cleaned, errors="coerce")
-
-
-def normalize_geoid(value):
-    """Return an 11-digit tract GEOID without changing its identity."""
-    if pd.isna(value):
-        return None
-
-    text = str(value).strip()
-    if text.endswith(".0"):
-        text = text[:-2]
-
-    digits = re.sub(r"\D", "", text)
-    if not digits:
-        return None
-
-    return digits.zfill(11)[-11:]
-
-
-def read_csv(path, **kwargs):
-    """Read CSV files while tolerating common Windows encodings."""
-    last_error = None
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            frame = pd.read_csv(path, encoding=encoding, **kwargs)
-            frame.columns = [str(col).strip() for col in frame.columns]
-            return frame
-        except UnicodeDecodeError as error:
-            last_error = error
-    raise ValueError(f"Could not decode {path}") from last_error
-
-
-def require_columns(frame, columns, filename):
-    missing = [column for column in columns if column not in frame.columns]
-    if missing:
-        raise ValueError(f"{filename} is missing required columns: {missing}")
-
-
-def make_points(frame, longitude="lon", latitude="lat"):
-    points = gpd.GeoDataFrame(
-        frame.copy(),
-        geometry=gpd.points_from_xy(frame[longitude], frame[latitude]),
-        crs=CRS_WGS84,
-    )
-    return points.to_crs(CRS_DISTANCE)
-
-
-def keep_near_study_area(points, study_area):
-    """Keep points inside the study area or within a small outside buffer.
-
-    Nearby stores and services just beyond a tract boundary can still be
-    relevant to residents, so they remain eligible for nearest-distance
-    calculations. The tract output itself is never expanded.
-    """
-    buffered_area = study_area.geometry.unary_union.buffer(
-        NEARBY_DATA_BUFFER_MILES * FEET_PER_MILE
-    )
-    return points[points.geometry.intersects(buffered_area)].copy()
-
-
-# ---------------------------------------------------------------------
-# STEP 1: CENSUS TRACTS - SHAPEFILE IS THE STUDY-AREA AUTHORITY
-# ---------------------------------------------------------------------
-
-def load_tracts():
-    log("STEP 1 - Read census tracts from the supplied shapefile")
-
-    if not TRACT_FILE.exists():
-        raise FileNotFoundError(f"Shapefile not found: {TRACT_FILE}")
-
-    tracts = gpd.read_file(TRACT_FILE)
-
-    if tracts.empty:
-        raise ValueError("The census tract shapefile contains no features.")
-    if tracts.crs is None:
-        raise ValueError("The census tract shapefile has no defined CRS.")
-
-    columns_lower = {column.lower(): column for column in tracts.columns}
-    id_column = columns_lower.get("geoid") or columns_lower.get("tract_id")
-
-    if id_column is None:
-        raise ValueError(
-            "The shapefile must contain a GEOID or tract_id field."
+def extract_inputs():
+    """Use the supplied files directly from the configured data folder."""
+    if not DATA_DIR.exists():
+        raise FileNotFoundError(
+            f"Could not find the data folder: {DATA_DIR}\\n"
+            "Check that C:\\Users\\kibow\\Documents\\Data exists, "
+            "or set the FOOD_DATA_DIR environment variable."
         )
 
-    tracts["Tract_ID"] = tracts[id_column].map(normalize_geoid)
-    tracts = tracts.dropna(subset=["Tract_ID"]).copy()
-    tracts = tracts.drop_duplicates(subset="Tract_ID")
-    tracts = tracts[
-        tracts.geometry.notna() & ~tracts.geometry.is_empty
-    ].copy()
+    required = [
+        "YoungstownCensusTracts.shp",
+        "YoungstownCensusTracts.shx",
+        "YoungstownCensusTracts.dbf",
+        "YoungstownCensusTracts.prj",
+        "grocery_stores.csv",
+        "resources.csv",
+        "wrta_gfts.zip",
+    ]
 
-    if tracts.empty:
-        raise ValueError("No valid census tract features remain in the shapefile.")
+    missing = [
+        filename for filename in required
+        if not (DATA_DIR / filename).is_file()
+    ]
+    if missing:
+        raise FileNotFoundError(
+            "The following required files were not found directly inside "
+            f"{DATA_DIR}:\\n- " + "\\n- ".join(missing)
+        )
 
-    name_column = columns_lower.get("namelsad") or columns_lower.get("name")
-    if name_column:
-        tracts["Tract_Name"] = tracts[name_column].astype(str)
+    return DATA_DIR
+
+
+# ---------------------------------------------------------------------
+# STEP 1: CENSUS TRACT BOUNDARIES
+# ---------------------------------------------------------------------
+
+def load_tracts(work_dir):
+    banner("STEP 1: Load the supplied Youngstown census tract boundaries")
+    shp = work_dir / "YoungstownCensusTracts.shp"
+    tracts = gpd.read_file(shp)
+
+    if tracts.crs is None:
+        raise ValueError("The supplied tract shapefile has no coordinate reference system.")
+
+    id_col = "GEOID" if "GEOID" in tracts.columns else "tract_id"
+    if id_col not in tracts.columns:
+        raise ValueError("The tract shapefile does not contain GEOID or tract_id.")
+
+    tracts["Tract_ID"] = (
+        tracts[id_col].astype(str).str.extract(r"(\d{11})")[0]
+    )
+    tracts = tracts.dropna(subset=["Tract_ID"]).drop_duplicates("Tract_ID")
+    tracts = tracts[tracts.geometry.notna() & ~tracts.geometry.is_empty].copy()
+
+    if "NAMELSAD" in tracts.columns:
+        tracts["Tract_Name"] = tracts["NAMELSAD"].astype(str)
+    elif "NAME" in tracts.columns:
+        tracts["Tract_Name"] = "Census Tract " + tracts["NAME"].astype(str)
     else:
         tracts["Tract_Name"] = "Census Tract " + tracts["Tract_ID"]
 
+    if {"INTPTLAT", "INTPTLON"}.issubset(tracts.columns):
+        tracts["int_lat"] = numeric(tracts["INTPTLAT"])
+        tracts["int_lon"] = numeric(tracts["INTPTLON"])
+    else:
+        centers = tracts.geometry.representative_point().to_crs(CRS_WGS84)
+        tracts["int_lat"] = centers.y.to_numpy()
+        tracts["int_lon"] = centers.x.to_numpy()
+
     tracts = tracts.to_crs(CRS_DISTANCE)
-    tracts["geometry"] = tracts.geometry.make_valid()
+    tracts["geometry"] = tracts.geometry.buffer(0)
     tracts["area_sqmi"] = tracts.geometry.area / (FEET_PER_MILE ** 2)
 
-    # Use a point guaranteed to fall inside each polygon.
-    representative_points = tracts.geometry.representative_point()
-    tracts["origin_geometry"] = representative_points
-
-    print(f"Study-area tracts read from shapefile: {len(tracts)}")
-    print("No additional census tracts are created or added.")
-
+    print(f"Loaded {len(tracts)} census tracts.")
+    print("Study area: supplied Youngstown census tract boundary file.")
     return tracts[
-        ["Tract_ID", "Tract_Name", "area_sqmi", "geometry", "origin_geometry"]
+        ["Tract_ID", "Tract_Name", "area_sqmi", "int_lat", "int_lon", "geometry"]
     ].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------
-# STEP 2: ACS DATA - JOIN ONLY TO SHAPEFILE TRACT IDS
+# STEP 2: GROCERY STORES
 # ---------------------------------------------------------------------
 
-def join_acs(tracts):
-    log("STEP 2 - Join ACS attributes to the shapefile tracts")
-
-    if not ACS_FILE.exists():
-        print("ACS file not found; continuing without ACS attributes.")
-        return tracts
-
-    acs = read_csv(ACS_FILE, dtype={"tract_id": str})
-    require_columns(
-        acs,
-        [
-            "tract_id", "total_population", "median_income",
-            "poverty_rate", "no_vehicle_rate",
-        ],
-        ACS_FILE.name,
+def load_stores(work_dir):
+    banner("STEP 2: Load grocery and food retail locations")
+    raw = read_csv_bytes(
+        (work_dir / "grocery_stores.csv").read_bytes(),
+        dtype={"Tract_ID": str, "Zip_Code": str},
     )
 
-    acs["Tract_ID"] = acs["tract_id"].map(normalize_geoid)
-
-    for column in [
-        "total_population", "median_income", "poverty_rate", "no_vehicle_rate"
-    ]:
-        acs[column] = to_numeric(acs[column])
-
-    acs = acs[
-        [
-            "Tract_ID", "total_population", "median_income",
-            "poverty_rate", "no_vehicle_rate",
-        ]
-    ].drop_duplicates("Tract_ID")
-
-    # Left join preserves every feature from the shapefile and cannot add
-    # any of the other county tracts present in the ACS CSV.
-    result = tracts.merge(acs, on="Tract_ID", how="left", validate="one_to_one")
-
-    matched = result["total_population"].notna().sum()
-    print(f"ACS records matched to shapefile tracts: {matched} of {len(result)}")
-    return result
-
-
-# ---------------------------------------------------------------------
-# STEP 3: FOOD STORES
-# ---------------------------------------------------------------------
-
-def load_stores(tracts):
-    log("STEP 3 - Read grocery and food retail locations")
-
-    stores = read_csv(STORE_FILE, dtype={"Tract_ID": str})
-    require_columns(
-        stores,
-        [
-            "store_id", "store_name", "store_address", "city",
-            "Store_Type", "Latitude", "Longitude",
-        ],
-        STORE_FILE.name,
-    )
+    required = [
+        "store_id", "store_name", "store_address", "city", "Store_Type",
+        "Latitude", "Longitude",
+    ]
+    missing = [c for c in required if c not in raw.columns]
+    if missing:
+        raise ValueError(f"grocery_stores.csv is missing columns: {missing}")
 
     stores = pd.DataFrame({
-        "Store_ID": stores["store_id"].astype(str).str.strip(),
-        "Name": stores["store_name"].map(clean_text),
-        "Address": stores["store_address"].map(clean_text),
-        "City": stores["city"].map(clean_text),
-        "Type": stores["Store_Type"].fillna("Unknown").map(clean_text),
-        "lat": to_numeric(stores["Latitude"]),
-        "lon": to_numeric(stores["Longitude"]),
-    }).drop_duplicates("Store_ID")
+        "Store_ID": raw["store_id"].astype(str).str.strip(),
+        "Name": raw["store_name"].map(normalize_text),
+        "Address": raw["store_address"].map(normalize_text),
+        "City": raw["city"].map(normalize_text),
+        "Zip": raw["Zip_Code"].map(normalize_text) if "Zip_Code" in raw else "",
+        "Type": raw["Store_Type"].fillna("Unknown").map(normalize_text),
+        "Tract_ID_source": raw["Tract_ID"].astype(str).str.strip()
+            if "Tract_ID" in raw else "",
+        "lat": numeric(raw["Latitude"]),
+        "lon": numeric(raw["Longitude"]),
+    })
 
-    stores = stores.dropna(subset=["lat", "lon"]).copy()
+    stores = stores.drop_duplicates("Store_ID")
+    stores = stores[valid_coordinates(stores["lat"], stores["lon"])].copy()
     stores["Type_key"] = stores["Type"].str.lower().str.strip()
     stores["full_service"] = stores["Type_key"].isin(FULL_SERVICE_TYPES)
-    stores["Category"] = stores["Type_key"].map(STORE_CATEGORIES).fillna(
-        "Other food store"
-    )
+    stores["Category"] = stores["Type_key"].map(STORE_CATEGORY).fillna("Other food store")
 
-    stores = make_points(stores)
-    stores = keep_near_study_area(stores, tracts)
+    print(f"Usable store locations: {len(stores)}")
+    print("Store types:")
+    print(stores["Type"].value_counts().to_string())
+    print("Note: the supplied file does not verify whether each store is currently open.")
 
-    print(f"Food stores within/near the supplied study area: {len(stores)}")
     return stores.reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------
-# STEP 4: COMMUNITY FOOD RESOURCES
+# STEP 3: COMMUNITY FOOD RESOURCES
 # ---------------------------------------------------------------------
 
-def classify_resource(name, details):
-    text = f"{name} {details}".lower()
-
+def classify_resource(details, name):
+    text = f"{details} {name}".lower()
     if re.search(r"pantry|food bank", text):
         return "Food Pantry"
     if re.search(
-        r"giveaway|distribution|food assistance|emergency|feeding|food basket",
+        r"giveaway|distribution|food:|food and|food &|food assistance|"
+        r"emergency|feeding|basket",
         text,
     ):
         return "Food Giveaway"
-    if re.search(r"meal|kitchen|breakfast|lunch|dinner|soup|cafe|café", text):
+    if re.search(r"meal|kitchen|breakfast|lunch|dinner|dining|soup|cafe|café", text):
         return "Free Meals"
     return "Other / Call Ahead"
 
 
-def load_resources(tracts):
-    log("STEP 4 - Read community food resources")
+def load_resources(work_dir):
+    banner("STEP 3: Load community food resources")
+    raw = read_csv_bytes((work_dir / "resources.csv").read_bytes())
 
-    resources = read_csv(RESOURCE_FILE)
-    require_columns(
-        resources,
-        [
-            "resource_id", "resource_name", "longitude", "latitude",
-            "details", "requirements",
-        ],
-        RESOURCE_FILE.name,
-    )
+    required = [
+        "resource_id", "resource_name", "longitude", "latitude",
+        "details", "requirements",
+    ]
+    missing = [c for c in required if c not in raw.columns]
+    if missing:
+        raise ValueError(f"resources.csv is missing columns: {missing}")
 
     resources = pd.DataFrame({
-        "Resource_ID": resources["resource_id"].astype(str).str.strip(),
-        "Name": resources["resource_name"].map(clean_text),
-        "Address": (
-            resources["resource_address"].map(clean_text)
-            if "resource_address" in resources else ""
-        ),
-        "Phone": (
-            resources["phone"].map(clean_text)
-            if "phone" in resources else ""
-        ),
-        "Details": resources["details"].fillna("").astype(str),
-        "Requirements": resources["requirements"].fillna("").map(clean_text),
-        "lat": to_numeric(resources["latitude"]),
-        "lon": to_numeric(resources["longitude"]),
+        "Resource_ID": raw["resource_id"].astype(str).str.strip(),
+        "Name": raw["resource_name"].map(normalize_text),
+        "Address": raw["resource_address"].map(normalize_text)
+            if "resource_address" in raw else "",
+        "Phone": raw["phone"].map(normalize_text) if "phone" in raw else "",
+        "Details": raw["details"].fillna("").astype(str)
+            .str.replace(r"\s*\n\s*", " | ", regex=True).str.strip(),
+        "Requirements": raw["requirements"].fillna("").astype(str).map(normalize_text),
+        "lat": numeric(raw["latitude"]),
+        "lon": numeric(raw["longitude"]),
     }).drop_duplicates("Resource_ID")
 
-    resources = resources.dropna(subset=["lat", "lon"]).copy()
     resources["Type"] = [
-        classify_resource(name, details)
-        for name, details in zip(resources["Name"], resources["Details"])
+        classify_resource(details, name)
+        for details, name in zip(resources["Details"], resources["Name"])
     ]
+    before = len(resources)
+    resources = resources[
+        valid_coordinates(resources["lat"], resources["lon"])
+    ].copy()
 
-    resources = make_points(resources)
-    resources = keep_near_study_area(resources, tracts)
-
-    print(f"Food resources within/near the supplied study area: {len(resources)}")
+    print(f"Usable mapped resources: {len(resources)} of {before}")
+    print(resources["Type"].value_counts().to_string())
     return resources.reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------
-# STEP 5: WRTA GTFS
+# STEP 4: WRTA GTFS TRANSIT DATA
 # ---------------------------------------------------------------------
 
-def load_gtfs():
-    log("STEP 5 - Read WRTA GTFS data")
-
-    if not GTFS_FILE.exists():
-        raise FileNotFoundError(f"GTFS archive not found: {GTFS_FILE}")
-
+def load_gtfs(work_dir):
+    banner("STEP 4: Load WRTA GTFS transit data")
+    gtfs_path = work_dir / "wrta_gfts.zip"
     tables = {}
-    required_files = ["stops.txt", "stop_times.txt", "trips.txt"]
 
-    with zipfile.ZipFile(GTFS_FILE) as archive:
-        file_lookup = {
-            Path(name).name.lower(): name
-            for name in archive.namelist()
-            if not name.endswith("/")
-        }
+    needed = {
+        "stops": None,
+        "routes": None,
+        "trips": None,
+        "shapes": None,
+        "stop_times": ["trip_id", "stop_id"],
+    }
 
-        for filename in required_files:
-            if filename not in file_lookup:
-                raise FileNotFoundError(
-                    f"{filename} was not found inside {GTFS_FILE.name}"
-                )
+    with zipfile.ZipFile(gtfs_path) as archive:
+        available = {Path(n).name: n for n in archive.namelist()}
+        for table, columns in needed.items():
+            filename = f"{table}.txt"
+            if filename not in available:
+                raise FileNotFoundError(f"{filename} is missing inside wrta_gfts.zip.")
+            with archive.open(available[filename]) as f:
+                tables[table] = pd.read_csv(f, dtype=str, usecols=columns)
 
-        for table in ["stops", "stop_times", "trips"]:
-            with archive.open(file_lookup[f"{table}.txt"]) as file:
-                if table == "stop_times":
-                    tables[table] = pd.read_csv(
-                        file, dtype=str, usecols=["trip_id", "stop_id"]
-                    )
-                elif table == "trips":
-                    # Keep shape_id when the feed provides it so route lines
-                    # can be linked to the trips.
-                    tables[table] = pd.read_csv(
-                        file,
-                        dtype=str,
-                        usecols=lambda column: column in {
-                            "trip_id", "route_id", "shape_id"
-                        },
-                    )
-                else:
-                    tables[table] = pd.read_csv(file, dtype=str)
-
-        if "routes.txt" in file_lookup:
-            with archive.open(file_lookup["routes.txt"]) as file:
-                tables["routes"] = pd.read_csv(file, dtype=str)
-
-        if "shapes.txt" in file_lookup:
-            with archive.open(file_lookup["shapes.txt"]) as file:
-                tables["shapes"] = pd.read_csv(file, dtype=str)
-
+    print({name: len(df) for name, df in tables.items()})
     return tables
 
 
 def build_transit(gtfs, tracts):
     stops = gtfs["stops"].copy()
-    require_columns(stops, ["stop_id", "stop_name", "stop_lat", "stop_lon"], "stops.txt")
+    stops["lat"] = numeric(stops["stop_lat"])
+    stops["lon"] = numeric(stops["stop_lon"])
+    stops = stops[valid_coordinates(stops["lat"], stops["lon"])].copy()
 
-    stops = pd.DataFrame({
-        "Stop_ID": stops["stop_id"].astype(str),
-        "Stop_Name": stops["stop_name"].fillna("").astype(str),
-        "lat": to_numeric(stops["stop_lat"]),
-        "lon": to_numeric(stops["stop_lon"]),
-    }).dropna(subset=["lat", "lon"])
-
-    stop_events = (
-        gtfs["stop_times"].groupby("stop_id").size().rename("service_events")
+    visits = (
+        gtfs["stop_times"].groupby("stop_id").size()
+        .rename("service_events").reset_index()
     )
-    stops = stops.merge(
-        stop_events, left_on="Stop_ID", right_index=True, how="left"
-    )
+    stops = stops.merge(visits, on="stop_id", how="left")
     stops["service_events"] = stops["service_events"].fillna(0).astype(int)
+    stops = stops.rename(columns={
+        "stop_id": "Stop_ID",
+        "stop_name": "Stop_Name",
+    })
+    stops = make_points(
+        stops[["Stop_ID", "Stop_Name", "service_events", "lat", "lon"]]
+    )
+    stops = tag_with_tract(stops, tracts)
 
-    stops = make_points(stops)
-    stops = keep_near_study_area(stops, tracts)
-
-    routes = gpd.GeoDataFrame(
-        {"Route_ID": [], "Route_Name": [], "color": []},
-        geometry=gpd.GeoSeries([], crs=CRS_DISTANCE),
-        crs=CRS_DISTANCE,
+    trips = gtfs["trips"][["trip_id", "route_id"]].drop_duplicates()
+    stop_routes = (
+        gtfs["stop_times"][["trip_id", "stop_id"]].drop_duplicates()
+        .merge(trips, on="trip_id", how="inner")
+        [["stop_id", "route_id"]].drop_duplicates()
+        .rename(columns={"stop_id": "Stop_ID", "route_id": "Route_ID"})
     )
 
-    if "shapes" in gtfs and "routes" in gtfs:
-        shapes = gtfs["shapes"].copy()
-        required_shape_cols = {
-            "shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"
-        }
-        if required_shape_cols.issubset(shapes.columns):
-            shapes["lat"] = to_numeric(shapes["shape_pt_lat"])
-            shapes["lon"] = to_numeric(shapes["shape_pt_lon"])
-            shapes["sequence"] = to_numeric(shapes["shape_pt_sequence"])
-            shapes = shapes.dropna(subset=["lat", "lon", "sequence"])
+    shapes = gtfs["shapes"].copy()
+    shapes["lat"] = numeric(shapes["shape_pt_lat"])
+    shapes["lon"] = numeric(shapes["shape_pt_lon"])
+    shapes["sequence"] = numeric(shapes["shape_pt_sequence"])
+    shapes = shapes.dropna(subset=["lat", "lon", "sequence"])
 
-            records = []
-            for shape_id, group in shapes.sort_values("sequence").groupby("shape_id"):
-                if len(group) >= 2:
-                    records.append({
-                        "shape_id": shape_id,
-                        "geometry": LineString(zip(group["lon"], group["lat"])),
-                    })
+    line_records = []
+    for shape_id, points in shapes.sort_values("sequence").groupby("shape_id"):
+        if len(points) >= 2:
+            line_records.append({
+                "shape_id": shape_id,
+                "geometry": LineString(zip(points["lon"], points["lat"])),
+            })
 
-            if records:
-                route_lines = gpd.GeoDataFrame(
-                    records, geometry="geometry", crs=CRS_WGS84
-                ).to_crs(CRS_DISTANCE)
+    if line_records:
+        lines = gpd.GeoDataFrame(
+            line_records, geometry="geometry", crs=CRS_WGS84
+        )
+        shape_routes = gtfs["trips"][["route_id", "shape_id"]].drop_duplicates()
+        lines = lines.merge(shape_routes, on="shape_id", how="inner").to_crs(CRS_DISTANCE)
+        routes = lines.dissolve(by="route_id", as_index=False)
+    else:
+        routes = gpd.GeoDataFrame(
+            columns=["route_id", "geometry"], geometry="geometry",
+            crs=CRS_DISTANCE,
+        )
 
-                trips = gtfs["trips"]
-                if "shape_id" in trips.columns:
-                    route_lookup = trips[["route_id", "shape_id"]].drop_duplicates()
-                    route_lines = route_lines.merge(
-                        route_lookup, on="shape_id", how="inner"
-                    )
-                    routes = route_lines.dissolve(
-                        by="route_id", as_index=False
-                    )
+    route_names = gtfs["routes"].copy()
+    for col in ["route_short_name", "route_long_name", "route_color"]:
+        if col not in route_names:
+            route_names[col] = np.nan
 
-                    route_info = gtfs["routes"].copy()
-                    for column in ["route_short_name", "route_long_name", "route_color"]:
-                        if column not in route_info:
-                            route_info[column] = ""
+    if len(routes):
+        routes = routes.merge(
+            route_names[["route_id", "route_short_name", "route_long_name", "route_color"]],
+            on="route_id", how="left",
+        )
+        routes["Route_Name"] = (
+            routes["route_long_name"].fillna(routes["route_short_name"])
+            .fillna(routes["route_id"])
+        )
+        routes["color"] = "#" + routes["route_color"].fillna("2b6cb0").astype(str).str.lstrip("#")
+        routes = routes.rename(columns={"route_id": "Route_ID"})
+        routes["geometry"] = routes.geometry.simplify(40)
+        routes = routes[["Route_ID", "Route_Name", "color", "geometry"]]
+    else:
+        routes = gpd.GeoDataFrame(
+            columns=["Route_ID", "Route_Name", "color", "geometry"],
+            geometry="geometry", crs=CRS_DISTANCE,
+        )
 
-                    routes = routes.merge(
-                        route_info[
-                            ["route_id", "route_short_name", "route_long_name", "route_color"]
-                        ],
-                        on="route_id",
-                        how="left",
-                    )
-                    routes["Route_ID"] = routes["route_id"]
-                    routes["Route_Name"] = routes["route_long_name"].replace(
-                        "", np.nan
-                    ).fillna(routes["route_short_name"]).fillna(routes["Route_ID"])
-                    routes["color"] = "#" + routes["route_color"].fillna(
-                        "2b6cb0"
-                    ).astype(str).str.lstrip("#")
-                    routes = routes[
-                        ["Route_ID", "Route_Name", "color", "geometry"]
-                    ]
-
-    print(f"WRTA bus stops within/near the supplied study area: {len(stops)}")
-    print(f"WRTA route geometries available: {len(routes)}")
-    return stops.reset_index(drop=True), routes
+    print(f"Mapped bus stops: {len(stops)}")
+    print(f"Mapped route geometries: {len(routes)}")
+    return stops, routes, stop_routes
 
 
 # ---------------------------------------------------------------------
-# STEP 6: SPATIAL ACCESS INDICATORS
+# STEP 5: ACCESS INDICATORS
 # ---------------------------------------------------------------------
 
-def nearest_distance(origins, targets, output_name, target_name=None):
+def nearest_distance(origins, id_col, targets, distance_name, extra=None):
+    extra = extra or []
     if targets.empty:
-        result = origins[["Tract_ID"]].copy()
-        result[output_name] = np.nan
-        if target_name:
-            result[target_name] = None
+        result = origins[[id_col]].copy()
+        result[distance_name] = np.nan
+        for col in extra:
+            result[col] = np.nan
         return result
 
-    target_columns = ["geometry"]
-    if target_name:
-        target_columns.append(target_name)
-
+    target_cols = extra + ["geometry"]
     joined = gpd.sjoin_nearest(
-        origins[["Tract_ID", "geometry"]],
-        targets[target_columns],
+        origins[[id_col, "geometry"]],
+        targets[target_cols],
         how="left",
         distance_col="_distance_feet",
     )
-
     joined = joined[~joined.index.duplicated(keep="first")].copy()
-    joined[output_name] = joined["_distance_feet"] / FEET_PER_MILE
-
-    columns = ["Tract_ID", output_name]
-    if target_name:
-        columns.append(target_name)
-
-    return joined[columns]
+    joined[distance_name] = joined["_distance_feet"] / FEET_PER_MILE
+    return joined[[id_col, distance_name] + extra]
 
 
-def count_within_radius(origins, targets, radius_miles, output_name):
+def count_within(origins, id_col, targets, miles, output_name):
     if targets.empty:
-        return pd.DataFrame({
-            "Tract_ID": origins["Tract_ID"],
-            output_name: 0,
-        })
+        return pd.DataFrame({id_col: origins[id_col], output_name: 0})
 
-    buffers = origins[["Tract_ID", "geometry"]].copy()
-    buffers["geometry"] = buffers.geometry.buffer(
-        radius_miles * FEET_PER_MILE
-    )
-
+    buffers = origins[[id_col, "geometry"]].copy()
+    buffers["geometry"] = buffers.geometry.buffer(miles * FEET_PER_MILE)
     target_points = targets[["geometry"]].copy()
     target_points["_count"] = 1
-
-    joined = gpd.sjoin(
-        buffers, target_points, how="left", predicate="intersects"
-    )
-
-    counts = joined.groupby("Tract_ID")["_count"].sum()
-    return (
-        counts.reindex(origins["Tract_ID"], fill_value=0)
-        .astype(int)
-        .rename(output_name)
-        .reset_index()
-    )
+    joined = gpd.sjoin(buffers, target_points, how="left", predicate="intersects")
+    counts = joined.groupby(id_col)["_count"].sum().fillna(0).astype(int)
+    return counts.rename(output_name).reset_index()
 
 
-def calculate_indicators(tracts, stores, resources, stops):
-    log("STEP 6 - Calculate access indicators")
+def compute_indicators(tracts, stores, resources, stops):
+    banner("STEP 5: Calculate food access indicators")
 
     origins = gpd.GeoDataFrame(
         tracts[["Tract_ID"]].copy(),
-        geometry=tracts["origin_geometry"],
-        crs=CRS_DISTANCE,
-    )
+        geometry=gpd.points_from_xy(tracts["int_lon"], tracts["int_lat"]),
+        crs=CRS_WGS84,
+    ).to_crs(CRS_DISTANCE)
 
     full_service = stores[stores["full_service"]].copy()
-    food_support = resources[
+    food_resources = resources[
         resources["Type"].isin(["Food Pantry", "Food Giveaway"])
     ].copy()
 
     result = tracts[["Tract_ID"]].copy()
 
-    nearest_grocery = nearest_distance(
-        origins, full_service, "dist_grocery_mi", "Name"
-    ).rename(columns={"Name": "nearest_store_name"})
+    nearest = nearest_distance(
+        origins, "Tract_ID", full_service,
+        "dist_grocery_mi", ["Store_ID", "Name"],
+    ).rename(columns={
+        "Store_ID": "nearest_store_id",
+        "Name": "nearest_store_name",
+    })
+    result = result.merge(nearest, on="Tract_ID", how="left")
 
-    result = result.merge(nearest_grocery, on="Tract_ID", how="left")
-
-    for targets, field in [
-        (stops, "dist_bus_stop_mi"),
-        (food_support, "dist_food_resource_mi"),
+    for targets, col in [
         (stores, "dist_any_food_store_mi"),
+        (stops, "dist_bus_stop_mi"),
+        (food_resources, "dist_food_resource_mi"),
     ]:
         result = result.merge(
-            nearest_distance(origins, targets, field),
-            on="Tract_ID",
-            how="left",
+            nearest_distance(origins, "Tract_ID", targets, col),
+            on="Tract_ID", how="left",
         )
 
     result = result.merge(
-        count_within_radius(
-            origins, full_service, GROCERY_COUNT_RADIUS_MILES,
-            "n_groceries_1mi",
-        ),
-        on="Tract_ID",
-        how="left",
+        count_within(origins, "Tract_ID", full_service,
+                     COUNT_RADIUS_MILES, "n_groceries_1mi"),
+        on="Tract_ID", how="left",
     )
-
     result = result.merge(
-        count_within_radius(
-            origins, resources, GROCERY_COUNT_RADIUS_MILES,
-            "n_food_resources_1mi",
-        ),
-        on="Tract_ID",
-        how="left",
+        count_within(origins, "Tract_ID", resources,
+                     COUNT_RADIUS_MILES, "n_food_resources_1mi"),
+        on="Tract_ID", how="left",
     )
 
-    stops_inside = gpd.sjoin(
-        stops,
-        tracts[["Tract_ID", "geometry"]],
-        how="inner",
-        predicate="within",
-    ) if not stops.empty else gpd.GeoDataFrame()
+    # Determine whether the nearest full-service grocery is near a bus stop.
+    if not stores.empty and not stops.empty:
+        store_near_stop = nearest_distance(
+            stores, "Store_ID", stops, "store_to_bus_mi"
+        )
+        stores = stores.merge(store_near_stop, on="Store_ID", how="left")
+        stores["near_transit"] = stores["store_to_bus_mi"] <= WALK_TO_TRANSIT_MILES
+        transit_lookup = stores.set_index("Store_ID")["near_transit"]
+        result["nearest_store_near_bus"] = (
+            result["nearest_store_id"].map(transit_lookup)
+            .map({True: "Yes", False: "No"}).fillna("Unknown")
+        )
+    else:
+        result["nearest_store_near_bus"] = "Unknown"
 
-    if not stops_inside.empty:
+    # Bus stops and routes assigned to each tract by spatial location.
+    inside_stops = stops[stops["in_study_area"]].copy()
+    if not inside_stops.empty:
         stop_counts = (
-            stops_inside.groupby("Tract_ID")
+            inside_stops.groupby("Tract_ID")
             .agg(
                 n_bus_stops=("Stop_ID", "size"),
                 scheduled_stop_events=("service_events", "sum"),
-            )
-            .reset_index()
+            ).reset_index()
         )
-        result = result.merge(stop_counts, on="Tract_ID", how="left")
     else:
-        result["n_bus_stops"] = 0
-        result["scheduled_stop_events"] = 0
+        stop_counts = pd.DataFrame(
+            columns=["Tract_ID", "n_bus_stops", "scheduled_stop_events"]
+        )
 
-    for field in ["n_groceries_1mi", "n_food_resources_1mi",
-                  "n_bus_stops", "scheduled_stop_events"]:
-        result[field] = result[field].fillna(0).astype(int)
+    result = result.merge(stop_counts, on="Tract_ID", how="left")
+    result[["n_bus_stops", "scheduled_stop_events"]] = (
+        result[["n_bus_stops", "scheduled_stop_events"]].fillna(0).astype(int)
+    )
 
-    return tracts.merge(result, on="Tract_ID", how="left", validate="one_to_one")
+    tracts = tracts.merge(result, on="Tract_ID", how="left")
+    print(tracts[[
+        "dist_grocery_mi", "dist_bus_stop_mi", "dist_food_resource_mi",
+        "n_groceries_1mi", "n_bus_stops",
+    ]].describe().round(2).to_string())
+
+    return tracts, stores
 
 
 # ---------------------------------------------------------------------
-# STEP 7: RELATIVE SPATIAL ACCESS SCORE
+# STEP 6: RELATIVE FOOD ACCESS SCORE
 # ---------------------------------------------------------------------
 
-def scale_0_to_1(values):
-    values = pd.to_numeric(values, errors="coerce")
+def scale_0_to_1(series):
+    values = pd.to_numeric(series, errors="coerce")
     if values.notna().sum() == 0:
-        return pd.Series(0.0, index=values.index)
+        return pd.Series(0.0, index=series.index)
 
     values = values.fillna(values.median())
-    low = values.quantile(0.05)
-    high = values.quantile(0.95)
-
+    low, high = values.quantile(0.05), values.quantile(0.95)
+    values = values.clip(lower=low, upper=high)
     if high <= low:
-        return pd.Series(0.0, index=values.index)
-
-    return (values.clip(low, high) - low) / (high - low)
+        return pd.Series(0.0, index=series.index)
+    return (values - low) / (high - low)
 
 
 def score_access(tracts):
-    log("STEP 7 - Calculate relative spatial food-access concern")
+    banner("STEP 6: Calculate relative food access concern score")
+    tracts = tracts.copy()
 
     components = pd.DataFrame(index=tracts.index)
-    components["grocery_distance"] = scale_0_to_1(
-        tracts["dist_grocery_mi"]
-    )
-    components["bus_distance"] = scale_0_to_1(
-        tracts["dist_bus_stop_mi"]
-    )
-    components["food_resource_distance"] = scale_0_to_1(
+    components["dist_grocery"] = scale_0_to_1(tracts["dist_grocery_mi"])
+    components["dist_bus"] = scale_0_to_1(tracts["dist_bus_stop_mi"])
+    components["dist_food_resource"] = scale_0_to_1(
         tracts["dist_food_resource_mi"]
     )
+    # Fewer nearby full-service groceries = greater access concern.
     components["grocery_scarcity"] = 1 - scale_0_to_1(
         tracts["n_groceries_1mi"]
     )
 
-    tracts = tracts.copy()
-    tracts["access_score"] = sum(
-        components[key] * weight for key, weight in WEIGHTS.items()
-    ) * 100
-    tracts["access_score"] = tracts["access_score"].round(1)
+    tracts["access_score"] = (
+        sum(components[key] * weight for key, weight in WEIGHTS.items()) * 100
+    ).round(1)
 
     tracts["access_rank"] = (
-        tracts["access_score"]
-        .rank(ascending=False, method="min")
-        .astype(int)
+        tracts["access_score"].rank(ascending=False, method="min").astype(int)
     )
-
-    # Percentile categories avoid qcut failures when there are few tracts
-    # or tied scores.
-    percentile = tracts["access_score"].rank(method="average", pct=True)
-    tracts["access_category"] = pd.cut(
-        percentile,
-        bins=[0, 0.25, 0.50, 0.75, 1.0],
-        labels=["Lower", "Moderate", "High", "Very High"],
-        include_lowest=True,
+    ranks = tracts["access_score"].rank(method="first")
+    tracts["access_category"] = pd.qcut(
+        ranks, 4, labels=CATEGORY_LABELS
     ).astype(str)
 
+    print("Tracts by relative access concern:")
+    print(tracts["access_category"].value_counts().reindex(CATEGORY_LABELS).to_string())
+    print("\nHighest access-concern tracts:")
+    print(
+        tracts.nsmallest(10, "access_rank")[
+            ["Tract_Name", "access_score", "dist_grocery_mi",
+             "dist_bus_stop_mi", "dist_food_resource_mi", "n_groceries_1mi"]
+        ].round(2).to_string(index=False)
+    )
     return tracts
 
 
 # ---------------------------------------------------------------------
-# STEP 8: BUILD THE FOLIUM DASHBOARD
+# STEP 7: SAVE SPATIAL AND TABULAR RESULTS
 # ---------------------------------------------------------------------
 
-def display_value(value, suffix=""):
-    if pd.isna(value):
-        return "Not available"
-    if isinstance(value, (float, np.floating)):
-        return f"{value:,.1f}{suffix}"
-    return f"{value:,}{suffix}" if isinstance(value, (int, np.integer)) else str(value)
+def save_geopackage(path, layers):
+    if path.exists():
+        path.unlink()
+    for layer_name, layer in layers.items():
+        if layer is not None and len(layer):
+            layer.to_file(path, layer=layer_name, driver="GPKG")
+    print(f"Saved spatial layers: {path}")
 
 
-def build_dashboard(tracts, stores, resources, stops, routes):
-    log("STEP 8 - Build interactive Folium dashboard")
+# ---------------------------------------------------------------------
+# STEP 8: BUILD THE INTERACTIVE FOLIUM DASHBOARD
+# ---------------------------------------------------------------------
 
-    tracts_wgs = tracts.to_crs(CRS_WGS84)
-    stores_wgs = stores.to_crs(CRS_WGS84)
-    resources_wgs = resources.to_crs(CRS_WGS84)
-    stops_wgs = stops.to_crs(CRS_WGS84)
-    routes_wgs = routes.to_crs(CRS_WGS84) if not routes.empty else routes
+def format_value(value, pattern, missing="Not available"):
+    return missing if pd.isna(value) else pattern.format(value)
 
-    min_x, min_y, max_x, max_y = tracts_wgs.total_bounds
-    map_object = folium.Map(
-        location=[(min_y + max_y) / 2, (min_x + max_x) / 2],
-        zoom_start=12,
-        tiles="OpenStreetMap",
-        control_scale=True,
-    )
 
-    folium.TileLayer(
-        "CartoDB positron", name="Light basemap"
-    ).add_to(map_object)
+def build_tract_profiles(tracts_wgs):
+    t = tracts_wgs
+    profile = pd.DataFrame({
+        "Tract": t["Tract_Name"],
+        "Access concern": (
+            t["access_category"] + " (score " + t["access_score"].astype(str)
+            + ", rank " + t["access_rank"].astype(str) + " of " + str(len(t)) + ")"
+        ),
+        "Nearest full-service grocery": (
+            t["nearest_store_name"].fillna("Not available") + " ("
+            + t["dist_grocery_mi"].map(lambda v: format_value(v, "{:.2f} miles"))
+            + ")"
+        ),
+        "Nearest bus stop": t["dist_bus_stop_mi"].map(
+            lambda v: format_value(v, "{:.2f} miles")
+        ),
+        "Nearest pantry / giveaway": t["dist_food_resource_mi"].map(
+            lambda v: format_value(v, "{:.2f} miles")
+        ),
+        "Any food store distance": t["dist_any_food_store_mi"].map(
+            lambda v: format_value(v, "{:.2f} miles")
+        ),
+        "Full-service groceries within 1 mile": t["n_groceries_1mi"].fillna(0).astype(int).astype(str),
+        "Food resources within 1 mile": t["n_food_resources_1mi"].fillna(0).astype(int).astype(str),
+        "Bus stops in tract": t["n_bus_stops"].fillna(0).astype(int).astype(str),
+        "Scheduled stop events": t["scheduled_stop_events"].fillna(0).astype(int).astype(str),
+        "Nearest grocery near a bus stop": t["nearest_store_near_bus"],
+        "access_category": t["access_category"],
+    })
+    layer = gpd.GeoDataFrame(profile, geometry=t.geometry, crs=CRS_WGS84)
+    fields = [c for c in profile.columns if c != "access_category"]
+    return layer, fields
 
-    # Tract polygons: exactly the features read from the supplied shapefile.
-    # Drop the helper point geometry column before converting to GeoJSON.
-    tract_map_data = tracts_wgs.drop(
-        columns=["origin_geometry"], errors="ignore"
-    ).copy()
 
-    tract_features = folium.FeatureGroup(
-        name="Food-access concern by supplied tract",
-        show=True,
-    )
-
-    def style_tract(feature):
-        category = feature["properties"].get("access_category", "Lower")
-        return {
-            "fillColor": CATEGORY_COLORS.get(category, "#999999"),
+def add_tract_layer(world_map, profile_layer, fields):
+    layer = folium.GeoJson(
+        profile_layer,
+        name="Food access concern by census tract",
+        style_function=lambda feature: {
+            "fillColor": CATEGORY_COLORS.get(
+                feature["properties"]["access_category"], "#999999"
+            ),
             "color": "#555555",
             "weight": 1,
-            "fillOpacity": 0.60,
-        }
-
-    popup_fields = [
-        "Tract_Name", "access_category", "access_score", "access_rank",
-        "dist_grocery_mi", "dist_bus_stop_mi", "dist_food_resource_mi",
-        "n_groceries_1mi", "total_population", "median_income",
-        "poverty_rate", "no_vehicle_rate",
-    ]
-    popup_aliases = [
-        "Census tract", "Access category", "Access score", "Access rank",
-        "Nearest grocery (miles)", "Nearest bus stop (miles)",
-        "Nearest pantry/giveaway (miles)", "Groceries within 1 mile",
-        "Population", "Median household income ($)", "Poverty rate (%)",
-        "Households without vehicle (%)",
-    ]
-    popup_fields = [field for field in popup_fields if field in tracts_wgs.columns]
-    popup_aliases = [
-        alias for field, alias in zip(
-            [
-                "Tract_Name", "access_category", "access_score", "access_rank",
-                "dist_grocery_mi", "dist_bus_stop_mi", "dist_food_resource_mi",
-                "n_groceries_1mi", "total_population", "median_income",
-                "poverty_rate", "no_vehicle_rate",
-            ],
-            [
-                "Census tract", "Access category", "Access score", "Access rank",
-                "Nearest grocery (miles)", "Nearest bus stop (miles)",
-                "Nearest pantry/giveaway (miles)", "Groceries within 1 mile",
-                "Population", "Median household income ($)", "Poverty rate (%)",
-                "Households without vehicle (%)",
-            ],
-        ) if field in popup_fields
-    ]
-
-    geojson = folium.GeoJson(
-        tract_map_data,
-        name="Supplied census tract polygons",
-        style_function=style_tract,
-        highlight_function=lambda feature: {
-            "weight": 3, "color": "#111111"
+            "fillOpacity": 0.58,
         },
+        highlight_function=lambda feature: {"weight": 3, "color": "black"},
         tooltip=folium.GeoJsonTooltip(
-            fields=["Tract_Name", "access_category", "access_score"],
-            aliases=["Census tract", "Concern", "Score"],
+            fields=["Tract", "access_category"],
+            aliases=["Census tract", "Access concern"],
         ),
         popup=folium.GeoJsonPopup(
-            fields=popup_fields,
-            aliases=popup_aliases,
-            localize=True,
-            max_width=380,
+            fields=fields,
+            aliases=[f"{field}:" for field in fields],
+            max_width=360,
         ),
-    ).add_to(tract_features)
+    ).add_to(world_map)
 
     plugins.Search(
-        layer=geojson,
-        search_label="Tract_Name",
-        placeholder="Search a supplied census tract",
+        layer=layer,
+        search_label="Tract",
         collapsed=False,
+        placeholder="Search census tract",
         search_zoom=13,
-    ).add_to(map_object)
-    tract_features.add_to(map_object)
+    ).add_to(world_map)
 
-    store_colors = {
-        "Full-service grocery": "green",
-        "Farmers market": "orange",
-        "Convenience store": "purple",
-        "Specialty store": "blue",
-        "Other food store": "gray",
+
+def add_store_layers(world_map, stores_wgs):
+    colors = {
+        "Full-service grocery": "#1b7837",
+        "Farmers market": "#e08214",
+        "Convenience store": "#7b3294",
+        "Specialty store": "#2166ac",
+        "Other food store": "#999999",
     }
-
     for category, group in stores_wgs.groupby("Category"):
-        feature_group = folium.FeatureGroup(
+        fg = folium.FeatureGroup(
             name=f"Food stores: {category}",
-            show=(category == "Full-service grocery"),
+            show=category == "Full-service grocery",
         )
-        for row in group.itertuples():
+        for store in group.itertuples():
+            popup = (
+                f"<b>{store.Name}</b><br>{store.Type}<br>"
+                f"{store.Address}, {store.City}"
+            )
             folium.CircleMarker(
-                [row.geometry.y, row.geometry.x],
-                radius=6 if row.full_service else 4,
-                color=store_colors.get(category, "gray"),
+                [store.geometry.y, store.geometry.x],
+                radius=6 if store.full_service else 4,
+                color=colors.get(category, "#999999"),
                 fill=True,
+                fill_color=colors.get(category, "#999999"),
                 fill_opacity=0.9,
-                popup=folium.Popup(
-                    f"<b>{row.Name}</b><br>{row.Type}<br>"
-                    f"{row.Address}, {row.City}",
-                    max_width=300,
-                ),
-            ).add_to(feature_group)
-        feature_group.add_to(map_object)
+                popup=folium.Popup(popup, max_width=280),
+            ).add_to(fg)
+        fg.add_to(world_map)
 
-    resource_colors = {
+
+def add_resource_layers(world_map, resources_wgs):
+    colors = {
         "Food Pantry": "red",
         "Food Giveaway": "orange",
         "Free Meals": "blue",
         "Other / Call Ahead": "gray",
     }
+    for resource_type, group in resources_wgs.groupby("Type"):
+        fg = folium.FeatureGroup(name=f"Community resources: {resource_type}")
+        for resource in group.itertuples():
+            popup = (
+                f"<b>{resource.Name}</b><br>{resource_type}<br>"
+                f"{resource.Address}<br>{resource.Phone}<br>"
+                f"{resource.Details}"
+            )
+            if resource.Requirements:
+                popup += f"<br>Requirements: {resource.Requirements}"
+            folium.Marker(
+                [resource.geometry.y, resource.geometry.x],
+                popup=folium.Popup(popup, max_width=320),
+                icon=folium.Icon(
+                    color=colors.get(resource_type, "gray"),
+                    icon="cutlery",
+                    prefix="glyphicon",
+                ),
+            ).add_to(fg)
+        fg.add_to(world_map)
 
-    resource_group = folium.FeatureGroup(
-        name="Community food resources", show=True
-    )
-    for row in resources_wgs.itertuples():
-        popup = (
-            f"<b>{row.Name}</b><br>{row.Type}<br>{row.Address}<br>"
-            f"{row.Phone}<br>{row.Details}<br>"
-            f"Requirements: {row.Requirements}"
-        )
-        folium.Marker(
-            [row.geometry.y, row.geometry.x],
-            popup=folium.Popup(popup, max_width=350),
-            icon=folium.Icon(
-                color=resource_colors.get(row.Type, "gray"),
-                icon="cutlery",
-                prefix="glyphicon",
-            ),
-        ).add_to(resource_group)
-    resource_group.add_to(map_object)
 
-    if not routes_wgs.empty:
+def add_transit_layers(world_map, routes_wgs, stops_wgs):
+    if routes_wgs is not None and not routes_wgs.empty:
         folium.GeoJson(
             routes_wgs,
             name="WRTA bus routes",
@@ -892,127 +822,157 @@ def build_dashboard(tracts, stores, resources, stops, routes):
                 "weight": 3,
                 "opacity": 0.85,
             },
-            tooltip=folium.GeoJsonTooltip(
-                fields=["Route_Name"], aliases=["WRTA route"]
-            ),
-        ).add_to(map_object)
+            tooltip=folium.GeoJsonTooltip(fields=["Route_Name"], aliases=["Route"]),
+        ).add_to(world_map)
 
     stop_group = folium.FeatureGroup(name="WRTA bus stops", show=False)
-    for row in stops_wgs.itertuples():
+    for stop in stops_wgs.itertuples():
         folium.CircleMarker(
-            [row.geometry.y, row.geometry.x],
-            radius=3,
-            color="#222222",
+            [stop.geometry.y, stop.geometry.x],
+            radius=2,
+            color="#333333",
             fill=True,
-            fill_opacity=0.85,
-            tooltip=row.Stop_Name,
+            fill_opacity=0.8,
+            tooltip=str(stop.Stop_Name),
         ).add_to(stop_group)
-    stop_group.add_to(map_object)
+    stop_group.add_to(world_map)
 
-    legend_items = "".join(
-        f'<div><span style="display:inline-block;width:12px;height:12px;'
-        f'background:{color};margin-right:7px"></span>{label}</div>'
+
+def add_dashboard_title_and_legend(world_map, tracts):
+    top5 = tracts.nsmallest(5, "access_rank")
+    top5_html = "".join(
+        f"<li>{name} — {score:.1f}</li>"
+        for name, score in zip(top5["Tract_Name"], top5["access_score"])
+    )
+    legend_html = "".join(
+        f'<div><span style="background:{color};padding:0 10px;'
+        f'margin-right:6px"></span>{label}</div>'
         for label, color in CATEGORY_COLORS.items()
     )
 
-    top_tracts = tracts.nsmallest(5, "access_rank")
-    top_items = "".join(
-        f"<li>{row.Tract_Name}: {row.access_score:.1f}</li>"
-        for row in top_tracts.itertuples()
+    html = (
+        '<div style="position:fixed;bottom:20px;left:15px;z-index:9999;'
+        'background:white;padding:10px 14px;border:1px solid #888;'
+        'border-radius:6px;font-size:13px;max-width:270px">'
+        '<b>Relative food access concern</b>'
+        + legend_html
+        + '<hr style="margin:6px 0"><b>Five highest-scoring tracts</b>'
+        + f'<ol style="margin:4px 0 0 18px;padding:0">{top5_html}</ol>'
+        + '<p style="font-size:11px;margin-bottom:0">'
+        'Score uses only supplied store, resource, tract and transit data.'
+        '</p></div>'
     )
-
-    legend = f"""
-    <div style="position:fixed;bottom:20px;left:15px;z-index:9999;
-                background:white;padding:10px 14px;border:1px solid #888;
-                border-radius:6px;font-size:12px;max-width:260px;">
-      <b>Relative spatial food-access concern</b>
-      {legend_items}
-      <hr>
-      <b>Five highest-scoring supplied tracts</b>
-      <ol>{top_items}</ol>
-      <small>Only census tracts in the supplied shapefile are included.</small>
-    </div>
-    """
-    map_object.get_root().html.add_child(folium.Element(legend))
-    folium.LayerControl(collapsed=False).add_to(map_object)
-    map_object.fit_bounds([[min_y, min_x], [max_y, max_x]])
-
-    output_html = SITE_DIR / "index.html"
-    map_object.save(str(output_html))
-    print(f"Dashboard saved to: {output_html}")
+    world_map.get_root().html.add_child(folium.Element(html))
+    world_map.get_root().html.add_child(folium.Element(
+        '<h3 style="position:fixed;top:8px;left:55px;z-index:9999;'
+        'background:white;padding:4px 10px;border-radius:6px;margin:0;'
+        'font-family:sans-serif">Youngstown Food Access Dashboard</h3>'
+    ))
 
 
-# ---------------------------------------------------------------------
-# STEP 9: SAVE RESULTS
-# ---------------------------------------------------------------------
+def build_map(tracts, stores, resources, stops, routes, output_file):
+    banner("STEP 8: Build interactive map")
+    tracts_wgs = tracts.to_crs(CRS_WGS84)
+    min_x, min_y, max_x, max_y = tracts_wgs.total_bounds
 
-def save_results(tracts, stores, resources, stops, routes):
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    SITE_DIR.mkdir(parents=True, exist_ok=True)
+    world_map = folium.Map(
+        location=[(min_y + max_y) / 2, (min_x + max_x) / 2],
+        zoom_start=12,
+        tiles="OpenStreetMap",
+    )
+    folium.TileLayer(
+        tiles="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+        attr="&copy; OpenStreetMap contributors &copy; CARTO",
+        name="Light Gray",
+        max_zoom=19,
+    ).add_to(world_map)
+    folium.TileLayer(
+        tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+        attr="Map data &copy; OpenStreetMap contributors, SRTM | OpenTopoMap",
+        name="Topographic",
+        max_zoom=17,
+    ).add_to(world_map)
+    world_map.fit_bounds([[min_y, min_x], [max_y, max_x]])
 
-    csv_output = SITE_DIR / "food_access_scores.csv"
-    tracts.drop(columns=["geometry", "origin_geometry"], errors="ignore") \
-        .sort_values("access_rank") \
-        .to_csv(csv_output, index=False)
-
-    gpkg_output = OUTPUT_DIR / "youngstown_food_access.gpkg"
-    if gpkg_output.exists():
-        gpkg_output.unlink()
-
-    layers = {
-        "census_tracts_access": tracts.drop(columns="origin_geometry"),
-        "food_stores": stores,
-        "community_resources": resources,
-        "wrta_stops": stops,
-        "wrta_routes": routes,
-    }
-
-    for layer_name, layer in layers.items():
-        if layer is not None and not layer.empty:
-            layer.to_file(
-                gpkg_output,
-                layer=layer_name,
-                driver="GPKG",
-            )
-
-    print(f"CSV table saved to: {csv_output}")
-    print(f"GeoPackage saved to: {gpkg_output}")
+    profile_layer, fields = build_tract_profiles(tracts_wgs)
+    add_tract_layer(world_map, profile_layer, fields)
+    add_store_layers(world_map, stores.to_crs(CRS_WGS84))
+    add_resource_layers(world_map, resources.to_crs(CRS_WGS84))
+    add_transit_layers(
+        world_map,
+        routes.to_crs(CRS_WGS84) if routes is not None and len(routes) else routes,
+        stops.to_crs(CRS_WGS84),
+    )
+    add_dashboard_title_and_legend(world_map, tracts)
+    folium.LayerControl(collapsed=False).add_to(world_map)
+    world_map.save(str(output_file))
+    print(f"Interactive dashboard saved: {output_file}")
 
 
 # ---------------------------------------------------------------------
-# MAIN
+# MAIN PROGRAM
 # ---------------------------------------------------------------------
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    SITE_DIR.mkdir(parents=True, exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    work_dir = extract_inputs()
 
-    tracts = load_tracts()
-    tracts = join_acs(tracts)
+    print(f"Input data folder: {DATA_DIR}")
+    print(f"Output folder: {OUT_DIR}")
 
-    stores = load_stores(tracts)
-    resources = load_resources(tracts)
+    tracts = load_tracts(work_dir)
+    stores_raw = load_stores(work_dir)
+    resources_raw = load_resources(work_dir)
+    gtfs = load_gtfs(work_dir)
 
-    gtfs = load_gtfs()
-    stops, routes = build_transit(gtfs, tracts)
+    stores = tag_with_tract(make_points(stores_raw), tracts)
+    resources = tag_with_tract(make_points(resources_raw), tracts)
+    stops, routes, stop_routes = build_transit(gtfs, tracts)
 
-    tracts = calculate_indicators(
+    print(
+        f"Stores located inside supplied tract boundaries: "
+        f"{int(stores['in_study_area'].sum())} of {len(stores)}"
+    )
+    print(
+        f"Community resources located inside supplied tract boundaries: "
+        f"{int(resources['in_study_area'].sum())} of {len(resources)}"
+    )
+
+    tracts, stores = compute_indicators(
         tracts, stores, resources, stops
     )
     tracts = score_access(tracts)
 
-    save_results(tracts, stores, resources, stops, routes)
-    build_dashboard(tracts, stores, resources, stops, routes)
+    # Save the final tract results as CSV and all spatial layers as GeoPackage.
+    csv_path = OUT_DIR / "youngstown_food_access_scores.csv"
+    tracts.drop(columns="geometry").sort_values("access_rank").to_csv(
+        csv_path, index=False
+    )
 
-    print("\nPROCESS COMPLETED")
-    print(f"Number of analysed census tracts: {len(tracts)}")
-    print("The tract count is determined exclusively by the supplied shapefile.")
-    print(f"Open the dashboard: {SITE_DIR / 'index.html'}")
+    gpkg_path = OUT_DIR / "youngstown_food_access.gpkg"
+    save_geopackage(gpkg_path, {
+        "census_tracts_access": tracts,
+        "food_stores": stores,
+        "community_resources": resources,
+        "wrta_stops": stops,
+        "wrta_routes": routes,
+    })
+
+    map_path = OUT_DIR / "youngstown_food_access_dashboard.html"
+    build_map(tracts, stores, resources, stops, routes, map_path)
+
+    print("\nCOMPLETED")
+    print(f"CSV results: {csv_path}")
+    print(f"GeoPackage: {gpkg_path}")
+    print(f"Interactive map: {map_path}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as error:
-        print(f"\nERROR: {error}", file=sys.stderr)
-        raise
+    main()
+
+
+# In[ ]:
+
+
+
+
