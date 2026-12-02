@@ -64,13 +64,20 @@ except ImportError as err:
 # ---------------------------------------------------------------------
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-# The supplied data files are stored directly in this folder.
-# You can override this path by setting the FOOD_DATA_DIR environment variable.
+PROJECT_DIR = SCRIPT_DIR.parent
+
 DATA_DIR = Path(
-    os.environ.get("FOOD_DATA_DIR", r"C:\Users\kibow\Documents\Data")
+    os.environ.get(
+        "FOOD_DATA_DIR",
+        PROJECT_DIR / "data" / "input"
+    )
 ).resolve()
+
 OUT_DIR = Path(
-    os.environ.get("FOOD_OUTPUT_DIR", DATA_DIR / "output")
+    os.environ.get(
+        "FOOD_OUTPUT_DIR",
+        PROJECT_DIR / "site"
+    )
 ).resolve()
 
 CRS_WGS84 = "EPSG:4326"
@@ -187,7 +194,7 @@ def extract_inputs():
     if not DATA_DIR.exists():
         raise FileNotFoundError(
             f"Could not find the data folder: {DATA_DIR}\\n"
-            "Check that C:\\Users\\kibow\\Documents\\Data exists, "
+            "Check that C:\\Users\\kibow\\Documents\\DataYoungstown\\data exists, "
             "or set the FOOD_DATA_DIR environment variable."
         )
 
