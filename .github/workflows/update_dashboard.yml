@@ -47,6 +47,15 @@ jobs:
         with:
           path: ./site
 
+  deploy:
+    needs: update-dashboard
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy dashboard
         id: deployment
         uses: actions/deploy-pages@v4
