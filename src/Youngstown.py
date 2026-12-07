@@ -1,38 +1,23 @@
-#!/usr/bin/env python
-# coding: utf-8
-
-# In[6]:
-
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
 
 """
-YOUNGSTOWN FOOD ACCESS INFORMATION SYSTEM
-CSCI 6920 - Term Project
-
-This version uses ONLY the supplied files stored in C:\\Users\\kibow\\Documents\\Data:
-  - YoungstownCensusTracts.shp and its shapefile sidecar files
+Youngstown Food Access Information System 
+The data used in this project include: 
+  - YoungstownCensusTracts.shp 
   - grocery_stores.csv
+  - median_income.csv
+  - poverty_rate.csv
   - resources.csv
+  - total_population.csv
+  - vehicle_rate.csv
   - wrta_gfts.zip (GTFS transit data)
 
-IMPORTANT DATA LIMITATION
--------------------------
-The supplied data folder does not contain acs_data.csv. Therefore, this version does not
-calculate or display population, income, poverty, population density, or vehicle
-ownership. It also does not describe the study area as all of Mahoning County:
-the supplied boundary file contains 31 City of Youngstown census tracts.
+The four socioeconomic CSV files are joined to the census tract boundaries using
+the 11-digit census tract ID (Tract_ID). 
 
-The dashboard calculates a data-supported Food Access Score using:
-  1. Distance to the nearest full-service grocery store
-  2. Distance to the nearest WRTA bus stop
-  3. Distance to the nearest food pantry / food giveaway
-  4. Number of full-service grocery stores within one mile
-
-The score is a relative spatial-access indicator, not a measure of household need.
-It ranges from 0 (lower access concern among the supplied tracts) to 100
-(higher access concern among the supplied tracts).
+This information system combines grocery access, transit access,
+food-resource access, grocery availability, vehicle access, income, poverty,
+and population density. It is a relative tract-level indicator, not
+a direct measure of individual household food insecurity.
 """
 
 from pathlib import Path
@@ -66,19 +51,14 @@ except ImportError as err:
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SCRIPT_DIR.parent
 
-DATA_DIR = Path(
-    os.environ.get(
-        "FOOD_DATA_DIR",
-        PROJECT_DIR / "data" / "input"
-    )
+# Input data are stored in data/input.
+INPUT_DIR = PROJECT_DIR / "data" / "input"
+
+# Final products are saved in site for GitHub Pages.
+OUT_DIR = Path(
+    os.environ.get("FOOD_OUTPUT_DIR", PROJECT_DIR / "site")
 ).resolve()
 
-OUT_DIR = Path(
-    os.environ.get(
-        "FOOD_OUTPUT_DIR",
-        PROJECT_DIR / "site"
-    )
-).resolve()
 
 CRS_WGS84 = "EPSG:4326"
 CRS_DISTANCE = "EPSG:3734"       # Ohio State Plane South, feet
@@ -106,14 +86,20 @@ STORE_CATEGORY = {
 
 WALK_TO_TRANSIT_MILES = 0.25
 COUNT_RADIUS_MILES = 1.0
-
-# These weights use only measures available in the supplied files.
+ 
+# These weights use only measures available in the data files used in this project.
 # Higher distance and fewer nearby groceries indicate greater access concern.
+# Model weights. Each component is normalized to a 0-1 scale before weighting.
+# Higher values represent greater relative food-access concern.
 WEIGHTS = {
-    "dist_grocery": 0.40,
-    "dist_bus": 0.25,
-    "dist_food_resource": 0.20,
-    "grocery_scarcity": 0.15,
+    "dist_grocery": 0.20,
+    "dist_bus": 0.10,
+    "dist_food_resource": 0.05,
+    "grocery_scarcity": 0.05,
+    "no_vehicle": 0.20,
+    "low_income": 0.15,
+    "poverty": 0.15,
+    "population_density": 0.10,
 }
 assert abs(sum(WEIGHTS.values()) - 1.0) < 1e-9
 
@@ -190,38 +176,40 @@ def normalize_text(value):
 
 
 def extract_inputs():
-    """Use the supplied files directly from the configured data folder."""
-    if not DATA_DIR.exists():
-        raise FileNotFoundError(
-            f"Could not find the data folder: {DATA_DIR}\\n"
-            "Check that C:\\Users\\kibow\\Documents\\DataYoungstown\\data exists, "
-            "or set the FOOD_DATA_DIR environment variable."
-        )
+    """Validate and use only the supplied files in data/input."""
 
     required = [
         "YoungstownCensusTracts.shp",
-        "YoungstownCensusTracts.shx",
         "YoungstownCensusTracts.dbf",
         "YoungstownCensusTracts.prj",
         "grocery_stores.csv",
+        "median_income.csv",
+        "poverty_rate.csv",
         "resources.csv",
+        "total_population.csv",
+        "vehicle_rate.csv",
         "wrta_gfts.zip",
     ]
 
     missing = [
-        filename for filename in required
-        if not (DATA_DIR / filename).is_file()
+        name for name in required
+        if not (INPUT_DIR / name).is_file()
     ]
+
     if missing:
         raise FileNotFoundError(
-            "The following required files were not found directly inside "
-            f"{DATA_DIR}:\\n- " + "\\n- ".join(missing)
+            f"Missing required input files in {INPUT_DIR}:\n- "
+            + "\n- ".join(missing)
         )
 
-    return DATA_DIR
+    os.environ.setdefault("SHAPE_RESTORE_SHX", "YES")
+
+    print("Using supplied input files from:", INPUT_DIR)
+    print("Using only the supplied input datasets.")
+
+    return INPUT_DIR
 
 
-# ---------------------------------------------------------------------
 # STEP 1: CENSUS TRACT BOUNDARIES
 # ---------------------------------------------------------------------
 
@@ -267,6 +255,101 @@ def load_tracts(work_dir):
     return tracts[
         ["Tract_ID", "Tract_Name", "area_sqmi", "int_lat", "int_lon", "geometry"]
     ].reset_index(drop=True)
+
+
+
+
+# ---------------------------------------------------------------------
+# STEP 1B: SOCIOECONOMIC CENSUS DATA
+# ---------------------------------------------------------------------
+
+def load_socioeconomic_data(work_dir, mapped_tracts):
+    """Load socioeconomic data for mapped tracts only; exclude all other tracts."""
+    banner("STEP 1B: Load income, poverty, population, and vehicle data")
+
+    specifications = {
+        "median_income.csv": "median_income",
+        "poverty_rate.csv": "poverty_rate",
+        "total_population.csv": "total_population",
+        "vehicle_rate.csv": "no_vehicle_rate",
+    }
+
+    study_tract_ids = set(mapped_tracts["Tract_ID"].astype(str))
+    print(f"Study-area tract IDs from boundary file: {len(study_tract_ids)}")
+
+    combined = None
+    for filename, value_column in specifications.items():
+        raw = read_csv_bytes(
+            (work_dir / filename).read_bytes(),
+            dtype={"tract_id": str},
+        )
+
+        required_columns = {"tract_id", value_column}
+        missing = required_columns - set(raw.columns)
+        if missing:
+            raise ValueError(
+                f"{filename} is missing required columns: {sorted(missing)}"
+            )
+
+        table = raw[["tract_id", value_column]].copy()
+        table["Tract_ID"] = table["tract_id"].astype(str).str.extract(
+            r"(\d{11})"
+        )[0]
+        table[value_column] = numeric(table[value_column])
+        table = table.dropna(subset=["Tract_ID"])
+        table = table.drop_duplicates("Tract_ID")
+
+        # Discard records outside the 31 tracts represented by the shapefile.
+        source_count = len(table)
+        table = table[table["Tract_ID"].isin(study_tract_ids)].copy()
+        print(
+            f"{filename}: retained {len(table)} mapped tracts; "
+            f"excluded {source_count - len(table)} outside-study-area records."
+        )
+
+        if combined is None:
+            combined = table[["Tract_ID", value_column]].copy()
+        else:
+            combined = combined.merge(
+                table[["Tract_ID", value_column]],
+                on="Tract_ID",
+                how="outer",
+                validate="one_to_one",
+            )
+
+    # A left join later preserves the 31 boundary tracts even if a CSV value is missing.
+    combined = combined[combined["Tract_ID"].isin(study_tract_ids)].copy()
+    print(f"Loaded socioeconomic records for study area: {len(combined)} census tracts")
+    print("Socioeconomic variables:", ", ".join(specifications.values()))
+    return combined
+
+
+def attach_socioeconomic_data(tracts, socioeconomic):
+    """Join socioeconomic variables to the mapped tract boundaries."""
+    result = tracts.merge(
+        socioeconomic,
+        on="Tract_ID",
+        how="left",
+        validate="one_to_one",
+    )
+
+    missing = result[
+        ["median_income", "poverty_rate", "total_population", "no_vehicle_rate"]
+    ].isna().any(axis=1).sum()
+
+    result["population_density"] = (
+        result["total_population"] / result["area_sqmi"].replace(0, np.nan)
+    )
+
+    if missing:
+        print(
+            f"Warning: {missing} mapped tracts have one or more missing "
+            "socioeconomic values."
+        )
+    else:
+        print("All mapped census tracts matched socioeconomic records.")
+
+    return result
 
 
 # ---------------------------------------------------------------------
@@ -648,6 +731,17 @@ def score_access(tracts):
         tracts["n_groceries_1mi"]
     )
 
+    # Socioeconomic vulnerability components.
+    components["no_vehicle"] = scale_0_to_1(tracts["no_vehicle_rate"])
+    components["low_income"] = 1 - scale_0_to_1(tracts["median_income"])
+    components["poverty"] = scale_0_to_1(tracts["poverty_rate"])
+
+    # Higher population density represents more residents potentially affected
+    # by limited food access within a tract.
+    components["population_density"] = scale_0_to_1(
+        tracts["population_density"]
+    )
+
     tracts["access_score"] = (
         sum(components[key] * weight for key, weight in WEIGHTS.items()) * 100
     ).round(1)
@@ -700,6 +794,21 @@ def build_tract_profiles(tracts_wgs):
         "Access concern": (
             t["access_category"] + " (score " + t["access_score"].astype(str)
             + ", rank " + t["access_rank"].astype(str) + " of " + str(len(t)) + ")"
+        ),
+        "Population": t["total_population"].map(
+            lambda v: format_value(v, "{:,.0f}")
+        ),
+        "Population density (people/sq. mi.)": t["population_density"].map(
+            lambda v: format_value(v, "{:,.0f}")
+        ),
+        "Median household income": t["median_income"].map(
+            lambda v: format_value(v, "${:,.0f}")
+        ),
+        "Poverty rate": t["poverty_rate"].map(
+            lambda v: format_value(v, "{:.1f}%")
+        ),
+        "Households without vehicle": t["no_vehicle_rate"].map(
+            lambda v: format_value(v, "{:.1f}%")
         ),
         "Nearest full-service grocery": (
             t["nearest_store_name"].fillna("Not available") + " ("
@@ -924,10 +1033,19 @@ def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     work_dir = extract_inputs()
 
-    print(f"Input data folder: {DATA_DIR}")
+    print(f"Input folder (attached files only): {INPUT_DIR}")
     print(f"Output folder: {OUT_DIR}")
 
     tracts = load_tracts(work_dir)
+    if len(tracts) != 31:
+        raise ValueError(
+            f"Expected exactly 31 study-area census tracts from "
+            f"YoungstownCensusTracts.shp, but found {len(tracts)}. "
+            "Check the supplied boundary shapefile before continuing."
+        )
+    socioeconomic = load_socioeconomic_data(work_dir, tracts)
+    tracts = attach_socioeconomic_data(tracts, socioeconomic)
+
     stores_raw = load_stores(work_dir)
     resources_raw = load_resources(work_dir)
     gtfs = load_gtfs(work_dir)
@@ -976,10 +1094,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-# In[ ]:
-
-
-
-
